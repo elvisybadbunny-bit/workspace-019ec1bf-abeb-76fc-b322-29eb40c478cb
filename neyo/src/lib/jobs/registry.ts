@@ -1,0 +1,131 @@
+/**
+ * Background job registry (Feature A.12).
+ * Each job has a name and a handler that receives a `progress` reporter.
+ * Add new jobs here; they become enqueue-able + cron-schedulable automatically.
+ */
+import { runSubscriptionStateMachine } from "@/lib/services/billing.service";
+import { retryDueDeliveries } from "@/lib/services/webhook.service";
+import { db } from "@/lib/db";
+
+export interface JobContext {
+  payload?: unknown;
+  progress: (pct: number) => Promise<void>;
+}
+
+export type JobHandler = (ctx: JobContext) => Promise<unknown>;
+
+/** Auto-purge recycle-bin items older than N days (G.6 + A.12). */
+async function recyclePurge(ctx: JobContext): Promise<{ purged: number }> {
+  const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // 30 days
+  await ctx.progress(20);
+  const res = await db.payment.deleteMany({
+    where: { NOT: { deletedAt: null }, deletedAt: { lt: cutoff } },
+  });
+  await ctx.progress(100);
+  return { purged: res.count };
+}
+
+/** Subscription state machine tick (A.5). */
+async function subscriptionTick(ctx: JobContext): Promise<{ changed: number }> {
+  await ctx.progress(10);
+  const changed = await runSubscriptionStateMachine();
+  await ctx.progress(100);
+  return { changed };
+}
+
+/** Overdue fee reminders for every tenant (B.7.12). */
+async function feeReminders(ctx: JobContext) {
+  await ctx.progress(10);
+  const { sendFeeReminders } = await import("@/lib/services/finance.service");
+  const tenants = await db.tenant.findMany({ select: { id: true } });
+  let sent = 0; let skipped = 0;
+  for (const t of tenants) {
+    const r = await sendFeeReminders(t.id);
+    sent += r.sent; skipped += r.skipped;
+  }
+  await ctx.progress(100);
+  return { sent, skipped };
+}
+
+/** Retry due webhook deliveries with exponential backoff (A.16.6). */
+async function webhookDeliver(ctx: JobContext) {
+  await ctx.progress(20);
+  const summary = await retryDueDeliveries();
+  await ctx.progress(100);
+  return summary;
+}
+
+/** G.14 — hard-delete demo tenants past their 24h expiry. */
+async function demoPurge(ctx: JobContext) {
+  await ctx.progress(10);
+  const { purgeExpiredDemos } = await import("@/lib/services/demo.service");
+  const summary = await purgeExpiredDemos();
+  await ctx.progress(100);
+  return summary;
+}
+
+/** G.15 — Monday weekly Term Trends Pulse digest to leadership (all tenants). */
+async function termPulse(ctx: JobContext) {
+  await ctx.progress(10);
+  const { sendWeeklyPulse } = await import("@/lib/services/term-pulse.service");
+  const summary = await sendWeeklyPulse();
+  await ctx.progress(100);
+  return summary;
+}
+
+export const JOBS: Record<string, JobHandler> = {
+  "subscription-state-machine": subscriptionTick,
+  "recycle-purge": recyclePurge,
+  "webhook-deliver": webhookDeliver,
+  "fee-reminders": feeReminders,
+  "demo-purge": demoPurge,
+  "term-pulse": termPulse,
+};
+
+export function isJob(name: string): boolean {
+  return name in JOBS;
+}
+
+/**
+ * Cron schedules in Africa/Nairobi time (A.12). `hour`/`minute` are local to
+ * Nairobi (UTC+3, no DST). The tick endpoint computes which are due.
+ */
+export interface CronDef {
+  name: string; // job name
+  hour: number; // 0-23 Nairobi time
+  minute: number; // 0-59
+  /** Optional Nairobi day-of-week (0=Sun … 6=Sat). Omit = run every day. */
+  dow?: number;
+  description: string;
+}
+
+export const CRON_SCHEDULES: CronDef[] = [
+  { name: "subscription-state-machine", hour: 1, minute: 0, description: "Daily 01:00 EAT — advance subscription states" },
+  { name: "recycle-purge", hour: 2, minute: 0, description: "Daily 02:00 EAT — purge recycle bin >30 days" },
+  { name: "fee-reminders", hour: 9, minute: 0, description: "Daily 09:00 EAT — SMS overdue fee reminders (3-day dedupe)" },
+  { name: "demo-purge", hour: 3, minute: 0, description: "Daily 03:00 EAT — hard-delete expired demo tenants (G.14)" },
+  { name: "term-pulse", hour: 7, minute: 0, dow: 1, description: "Monday 07:00 EAT — weekly Term Trends Pulse digest to leadership (G.15)" },
+];
+
+/**
+ * Jobs that should run on EVERY tick (the scheduler hits /api/jobs/tick each
+ * minute). The webhook retry queue (A.16.6) needs frequent polling so failed
+ * deliveries are re-attempted promptly once their backoff window elapses.
+ */
+export const EVERY_MINUTE_JOBS: string[] = ["webhook-deliver"];
+
+export const NAIROBI_OFFSET_MIN = 180; // UTC+3
+
+/** Current Nairobi {hour, minute} from a Date (UTC-based). */
+export function nairobiTime(now = new Date()): { hour: number; minute: number } {
+  const utcMin = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const local = (utcMin + NAIROBI_OFFSET_MIN) % (24 * 60);
+  return { hour: Math.floor(local / 60), minute: local % 60 };
+}
+
+/** Current Nairobi day-of-week (0=Sun … 6=Sat) from a Date (UTC-based). */
+export function nairobiDow(now = new Date()): number {
+  // Shift the instant into Nairobi local time, then read its UTC weekday.
+  const local = new Date(now.getTime() + NAIROBI_OFFSET_MIN * 60_000);
+  return local.getUTCDay();
+}
